@@ -179,7 +179,7 @@ func (v *Volume) deleteFileLocked(parentOID uint64, name string) error {
 		// matters when parent != root because upsertRootDir handles the
 		// root specially).
 		if parentOID == apfsRootDirInoNum {
-			filtered = upsertRootDir(filtered, v.hashedDrecKeys())
+			filtered = upsertRootDirMode(filtered, v.hashedDrecKeys())
 		} else {
 			var perr error
 			filtered, perr = patchParentNchildrenInList(filtered, parentOID)
@@ -337,7 +337,7 @@ func (v *Volume) deleteHardlinkAlias(parentOID uint64, name string, fileOID uint
 		}
 		// Decrement parent's nchildren by 1 (one alias gone).
 		if parentOID == apfsRootDirInoNum {
-			filtered = upsertRootDir(filtered, v.hashedDrecKeys())
+			filtered = upsertRootDirMode(filtered, v.hashedDrecKeys())
 		} else {
 			var perr error
 			filtered, perr = patchParentNchildrenInList(filtered, parentOID)
@@ -864,7 +864,7 @@ func (v *Volume) DeleteDirectory(parentOID uint64, name string) error {
 		}
 		filtered := filterOutKeys(existing, keysOnly)
 		if parentOID == apfsRootDirInoNum {
-			filtered = upsertRootDir(filtered, v.hashedDrecKeys())
+			filtered = upsertRootDirMode(filtered, v.hashedDrecKeys())
 		} else {
 			var perr error
 			filtered, perr = patchParentNchildrenInList(filtered, parentOID)

@@ -453,7 +453,7 @@ func (v *Volume) insertNewInodeRecordsLocked(newRecords []fsLeafKV, parentOID ui
 		all = append(all, existing...)
 		all = append(all, newRecords...)
 		if rebindToRoot {
-			all = upsertRootDir(all, v.hashedDrecKeys())
+			all = upsertRootDirMode(all, v.hashedDrecKeys())
 		} else {
 			all, err = patchParentNchildrenInList(all, parentOID)
 			if err != nil {

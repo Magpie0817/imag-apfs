@@ -129,7 +129,7 @@ func (v *Volume) createSpecialInode(parentOID uint64, name string, mode, drecTyp
 			all = upsertEntry(all, ne.key, ne.val)
 		}
 		if rebindToRoot {
-			all = upsertRootDir(all, v.hashedDrecKeys())
+			all = upsertRootDirMode(all, v.hashedDrecKeys())
 		} else {
 			all, err = patchParentNchildrenInList(all, parentOID)
 			if err != nil {

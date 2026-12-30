@@ -178,7 +178,7 @@ func (v *Volume) CreateFileMode(parentOID uint64, name string, data []byte, perm
 		all = append(all, existing...)
 		all = append(all, newRecords...)
 		if rebindToRoot {
-			all = upsertRootDir(all, v.hashedDrecKeys())
+			all = upsertRootDirMode(all, v.hashedDrecKeys())
 		} else {
 			all, err = patchParentNchildrenInList(all, parentOID)
 			if err != nil {
@@ -327,7 +327,7 @@ func (v *Volume) CreateSymlink(parentOID uint64, name, target string) (uint64, e
 			all = upsertEntry(all, ne.key, ne.val)
 		}
 		if rebindToRoot {
-			all = upsertRootDir(all, v.hashedDrecKeys())
+			all = upsertRootDirMode(all, v.hashedDrecKeys())
 		} else {
 			all, err = patchParentNchildrenInList(all, parentOID)
 			if err != nil {
@@ -787,7 +787,7 @@ func (v *Volume) CreateHardlink(targetOID, newParentOID uint64, newName string) 
 			all = upsertEntry(all, ne.key, ne.val)
 		}
 		if newParentOID == apfsRootDirInoNum {
-			all = upsertRootDir(all, v.hashedDrecKeys())
+			all = upsertRootDirMode(all, v.hashedDrecKeys())
 		} else {
 			all, err = patchParentNchildrenInList(all, newParentOID)
 			if err != nil {
@@ -917,7 +917,7 @@ func (v *Volume) CreateDirectory(parentOID uint64, name string, perm uint16) (ui
 			all = upsertEntry(all, ne.key, ne.val)
 		}
 		if rebindToRoot {
-			all = upsertRootDir(all, v.hashedDrecKeys())
+			all = upsertRootDirMode(all, v.hashedDrecKeys())
 		} else {
 			all, err = patchParentNchildrenInList(all, parentOID)
 			if err != nil {
@@ -2036,7 +2036,7 @@ func encodeDrecValue(fileID uint64, fileType uint16) []byte {
 // shape exactly: four records (two dentries + two inodes) at format time.
 //
 // `entries` is the full FS-tree leaf contents being assembled.
-func upsertRootDir(entries []fsLeafKV, hashed bool) []fsLeafKV {
+func upsertRootDirMode(entries []fsLeafKV, hashed bool) []fsLeafKV {
 	// Count J_DIR_REC entries whose key oid (= parent) is the root dir,
 	// for the root inode's nchildren field.
 	var nchildren uint32
@@ -2068,6 +2068,13 @@ func upsertRootDir(entries []fsLeafKV, hashed bool) []fsLeafKV {
 	privDrecVal := encodeDrecValue(apfsPrivDirInoNum, drecTypeDir)
 	entries = upsertEntry(entries, privDrecKey, privDrecVal)
 	return entries
+}
+
+// upsertRootDir is the legacy hashed-shape entry point (format containers,
+// case-insensitive volumes, existing tests). Real case-sensitive volumes call
+// upsertRootDirMode(entries, v.hashedDrecKeys()).
+func upsertRootDir(entries []fsLeafKV) []fsLeafKV {
+	return upsertRootDirMode(entries, true)
 }
 
 // upsertEntry replaces the entry whose key equals `key` (byte-for-byte)

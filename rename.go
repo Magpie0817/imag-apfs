@@ -193,7 +193,7 @@ func (v *Volume) Rename(oldParentOID uint64, oldName string, newParentOID uint64
 		filtered = upsertEntry(filtered, inodeKey, updatedInodeVal)
 		// Refresh affected parents' nchildren in the upsert pass.
 		if oldParentOID == apfsRootDirInoNum || newParentOID == apfsRootDirInoNum {
-			filtered = upsertRootDir(filtered, v.hashedDrecKeys())
+			filtered = upsertRootDirMode(filtered, v.hashedDrecKeys())
 		}
 		// Patch any non-root parents that are present in this leaf.
 		if oldParentOID != apfsRootDirInoNum {

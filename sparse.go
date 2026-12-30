@@ -94,7 +94,7 @@ func (v *Volume) CreateSparseFile(parentOID uint64, name string, size uint64) (u
 			all = upsertEntry(all, ne.key, ne.val)
 		}
 		if rebindToRoot {
-			all = upsertRootDir(all, v.hashedDrecKeys())
+			all = upsertRootDirMode(all, v.hashedDrecKeys())
 		} else {
 			all, err = patchParentNchildrenInList(all, parentOID)
 			if err != nil {

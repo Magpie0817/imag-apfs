@@ -103,7 +103,7 @@ func (c *Container) AddVolume(label string) (int, error) {
 	sealBlock(volOmapLeafBlock)
 
 	fsTreeBlock := make([]byte, bs)
-	if leaf, err := emitFSTreeLeafExplicit(upsertRootDir(nil, true), int(bs), fsTreeOID, defaultFormatXID); err == nil {
+	if leaf, err := emitFSTreeLeafExplicit(upsertRootDir(nil), int(bs), fsTreeOID, defaultFormatXID); err == nil {
 		copy(fsTreeBlock, leaf)
 	} else {
 		return 0, fmt.Errorf("apfs: AddVolume: emit FS-tree leaf: %w", err)
