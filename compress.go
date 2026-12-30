@@ -386,22 +386,21 @@ const rsrcMaxChunkSize = 0x10000
 // "data fork"). cmpType selects the per-chunk decoder (decmpfsTypeZlibResource
 // or decmpfsTypeRawResource).
 //
-// Layout consumed (canonical from afsctool / xnu):
+// Two layouts exist in the wild:
 //
-//	+0x000  uint32 BE data_offset       (= 0x100)
-//	+0x004  uint32 BE map_offset
-//	+0x008  uint32 BE data_size
-//	+0x00c  uint32 BE map_size
-//	+0x010  240 bytes reserved / stub map
-//	+0x100  compression header (16 bytes BE)
-//	+0x110  uint32 LE num_blocks
-//	+0x114  num_blocks * { uint32 LE offset, uint32 LE length }
-//	+...    chunk data
+//   - Apple's real layout (verified on an iOS 12 rootfs: launchd, CommCenter):
 //
-// Block descriptor offsets are relative to position 0x104 (the start of
-// the compression header's total_size word, i.e., 4 bytes inside the
-// compression header). This is the convention followed by Apple's xnu
-// decmpfs and by afsctool.
+//     +0x000  uint32 BE data_offset (= 0x100)
+//     +0x100  uint32 BE compressed data length (relative to 0x104; informal)
+//     +0x104  uint32 LE num_blocks
+//     +0x108  num_blocks * { uint32 LE offset, uint32 LE length } (relative to 0x104)
+//     +...    chunk data (a chunk starting with 0xFF is stored raw)
+//
+//   - The earlier "16-byte header" layout used by the original implementation
+//     and synthetic fixtures (num_blocks at 0x110, descriptors at 0x114).
+//     Kept as a fallback for compatibility.
+//
+// Modified by the imag-apfs fork (2026-12-30): try Apple's real layout first.
 func decmpfsResourceFork(rsrc []byte, cmpType uint32, expectedSize uint64) ([]byte, error) {
 	if _, err := checkDecmpfsSize(expectedSize); err != nil {
 		return nil, err
@@ -416,10 +415,22 @@ func decmpfsResourceFork(rsrc []byte, cmpType uint32, expectedSize uint64) ([]by
 	if dataOffset+20 > len(rsrc) {
 		return nil, fmt.Errorf("apfs: decmpfs rsrc: data fork truncated")
 	}
-	// Compression header is 16 bytes BE; we only need num_blocks at +0x10
-	// and the descriptor array that follows.
-	descBase := dataOffset + 0x14 // start of (offset,length) descriptor array
-	numBlocks := int(binary.LittleEndian.Uint32(rsrc[dataOffset+0x10 : dataOffset+0x14]))
+	// Apple's real layout: num_blocks at dataOffset+4, descriptors at dataOffset+8.
+	if out, err := decmpfsResourceForkAt(rsrc, cmpType, expectedSize, dataOffset+4, dataOffset+8); err == nil {
+		return out, nil
+	}
+	// Legacy 16-byte header layout (num_blocks at +0x10, descriptors at +0x14).
+	return decmpfsResourceForkAt(rsrc, cmpType, expectedSize, dataOffset+0x10, dataOffset+0x14)
+}
+
+// decmpfsResourceForkAt decodes a resource fork using an explicit block-count
+// location and descriptor-table base. Descriptor offsets are relative to
+// 0x104 (dataOffset+4), matching Apple's xnu decmpfs.
+func decmpfsResourceForkAt(rsrc []byte, cmpType uint32, expectedSize uint64, numBlocksOff, descBase int) ([]byte, error) {
+	if numBlocksOff < 0 || numBlocksOff+4 > len(rsrc) || descBase < 0 || descBase+8 > len(rsrc) {
+		return nil, fmt.Errorf("apfs: decmpfs rsrc: descriptor table truncated")
+	}
+	numBlocks := int(binary.LittleEndian.Uint32(rsrc[numBlocksOff : numBlocksOff+4]))
 	if numBlocks <= 0 {
 		return nil, fmt.Errorf("apfs: decmpfs rsrc: zero block count")
 	}
@@ -428,9 +439,7 @@ func decmpfsResourceFork(rsrc []byte, cmpType uint32, expectedSize uint64) ([]by
 	if numBlocks > len(rsrc)/8 || descBase+numBlocks*8 > len(rsrc) {
 		return nil, fmt.Errorf("apfs: decmpfs rsrc: descriptor array truncated (need %d blocks)", numBlocks)
 	}
-	// Block descriptor offsets are relative to dataOffset+4 (= start of
-	// the total_size word within the compression header).
-	descRefBase := dataOffset + 4
+	descRefBase := hfsRsrcHeaderSize + 4
 	out := make([]byte, 0, decmpfsOutCap(expectedSize, numBlocks))
 	for i := 0; i < numBlocks; i++ {
 		if expectedSize > 0 && uint64(len(out)) >= expectedSize {
