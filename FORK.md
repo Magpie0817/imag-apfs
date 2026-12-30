@@ -56,10 +56,43 @@ entries).  The iMag project needs to edit real iPhone rootfs images on Windows
     an independent Rust implementation (rustyAPFS v1.0.1 `ls` / `cat`):
     file present with mode 0644, parent 2, correct content, rest of the tree
     intact (`cat /imagxhci_probe.txt` matches).
-  - Still slow on real images: CreateFile takes ~106 s (tree walk/rebuild is
-    O(whole tree) with uncached block reads) — caching is the next step.
-- (planned) `cmd/imag-apfs` CLI: `info`, `free`, `ls`, `cat`, `create`,
-  `overwrite`, `extract`, plus UDIF (DMG) read/write on top.
+- **Correctness fixes after the first real-rootfs write**:
+  - `refreshRoot` now stamps the true tree-wide `key_count` / `node_count` /
+    `longest_*` from one meta walk (`computeFSTreeMeta`); upstream wrote
+    `node_count = 1 + len(rootEntries)` (5 instead of 35478 on the 4-level
+    iOS 12 tree).
+  - `refreshNonRootParentNchildren` -> `adjustParentNchildren(delta)`:
+    reads the parent inode's existing `nchildren` and adds/subtracts 1
+    instead of walking all 677k records per create/delete; fixes root-dir
+    metadata being rebuilt from a fixed synthetic inode on every create.
+- **Performance (real 4.6 GB rootfs)**:
+  - `blockcache.go`: 256 MiB LRU of raw blocks + OMAP lookup memo cache
+    (cleared on every write via `boundedWriter`). Disabled for containers
+    <= 1 chunk (<= 32,768 blocks) so upstream fault-injection tests keep
+    their exact read sequence; bypassed when `IgnoreChecksums` is on.
+  - `range_scan.go`: `visitFSTreeTypeRange(oid, typ, ...)` — one B-tree
+    descent + leaf-to-leaf cursor walk for all records of one (oid, type).
+    Replaces full-tree `traverseFSTree` filters in `ListXAttrs`,
+    `ReadXAttrStream`, `ListSiblings`, `collectFileExtents`,
+    `XAttrStreamReaderAt`, driver `ReadDir`, `DeleteFile` record
+    enumeration, `DeleteDirectory` child count/record enumeration,
+    `findSiblingID` / `findSurvivingSibling`.
+  - `Options.TrustPersistedNextObjID` (default false): trust a non-zero
+    `apfs_next_obj_id` (>= 1000) instead of scanning the whole tree on
+    first allocation; CLI enables it for Apple images.
+  - Result on the iOS 12 rootfs (warm process): CreateFile ~0.9 s,
+    Commit ~1 s (was 106 s / 6.6 s cold single-file).
+- **`cmd/imag-apfs` CLI + `api_extra.go`** (frozen against the C port):
+  `info`, `df [--chunks]`, `ls`, `cat`, `extract`, `put`, `write`, `mkdir`,
+  `rm`, `mv`, `script <file>` (one commit per invocation). `Volume.BeginTx`
+  wraps the existing undo journal so a failed script rolls back its
+  in-place block writes and leaves the image unchanged.
+  Verified end-to-end on a copy of the iOS 12 rootfs: mkdir / write / put /
+  rm / mv / overwrite / nested dir + a 20 MiB file allocated in chunk 1
+  (multi-chunk spaceman), then `rustyAPFS` independently lists and reads
+  every result (20 MiB file SHA-256 matches).
+- (planned) UDIF (DMG) read/rebuild on top of `cmd/imag-apfs`, GPT repack,
+  then turdus restore of a custom rootfs; C-port reference doc.
 
 ## Build
 

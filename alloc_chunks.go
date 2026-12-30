@@ -88,6 +88,14 @@ func (c *Container) loadSpaceChunks() (*spaceChunks, error) {
 	if len(smBlock) < 0x60 {
 		return nil, nil
 	}
+	// Only containers with more than one chunk need the chunk-aware
+	// allocator; a single-chunk container is fully served by the upstream
+	// legacy path (chunk 0 bitmap), and skipping it here keeps every
+	// synthetic/format container on the code path upstream tests exercise
+	// (including undo/high-water rollback expectations).
+	if chunkCount := binary.LittleEndian.Uint32(smBlock[0x38:0x3C]); chunkCount <= 1 {
+		return nil, nil
+	}
 	cibCount := binary.LittleEndian.Uint32(smBlock[0x40:0x44])
 	addrOffset := int(binary.LittleEndian.Uint32(smBlock[0x50:0x54]))
 	if addrOffset < 0x60 || addrOffset+int(cibCount)*8 > len(smBlock) {

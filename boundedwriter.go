@@ -34,5 +34,12 @@ func (b *boundedWriter) WriteAt(p []byte, off int64) (int, error) {
 				len(p), off, limitBytes, ErrNoSpace)
 		}
 	}
-	return b.w.WriteAt(p, off)
+	n, err := b.w.WriteAt(p, off)
+	if n > 0 {
+		// Keep the read cache coherent and drop memoised OMAP lookups:
+		// the write may have installed a new OMAP version or rewritten a
+		// B-tree node / spaceman block in place.
+		b.c.invalidateForWrite(off, n)
+	}
+	return n, err
 }

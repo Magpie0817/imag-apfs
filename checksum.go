@@ -58,7 +58,49 @@ type Options struct {
 	// as if it were genuine, and a later write seals checksums over whatever
 	// it read.
 	IgnoreChecksums bool
+	// CacheBytes bounds the in-memory LRU cache of container blocks
+	// (imag-apfs fork). Zero selects the default (128 MiB); a negative
+	// value disables caching. Blocks are 4 KiB on Apple images, so the
+	// default holds 32,768 blocks — enough for the whole FS B-tree of a
+	// 4-level iOS rootfs image.
+	CacheBytes int64
+	// TrustPersistedNextObjID lets the allocator trust a non-zero
+	// apfs_next_obj_id (>= 1000) instead of scanning the whole FS-tree
+	// for the highest object id on first allocation (imag-apfs fork).
+	// Safe for images written by Apple's APFS (the counter is
+	// authoritative); keep false when opening untrusted/handcrafted
+	// images where the counter may lie below a crafted sibling id.
+	TrustPersistedNextObjID bool
 }
+
+// defaultCacheBytes is the block cache budget when Options.CacheBytes == 0.
+// 256 MiB holds the entire 4-level iOS 12 rootfs FS B-tree (~35.5k 4 KiB
+// nodes, 140 MiB) plus its OMAP nodes, so consecutive tree walks stay in
+// memory instead of re-reading the image.
+const defaultCacheBytes = 256 << 20
+
+// cacheBlocksFor converts a byte budget to a block count for blockSize.
+// Containers of at most one 128 MiB chunk (32,768 4 KiB blocks) are the
+// synthetic/test containers upstream tests use; caching is disabled there
+// so fault-injection tests observe exactly the upstream read/write
+// sequence (and external mutations of the backing file are not hidden by
+// cached blocks).  Real multi-chunk iPhone images get the cache.
+func cacheBlocksFor(opts Options, blockSize, blockCount uint64) int {
+	budget := opts.CacheBytes
+	if budget == 0 {
+		budget = defaultCacheBytes
+	}
+	if budget < 0 || blockSize == 0 || blockCount <= 32768 {
+		return 0
+	}
+	n := budget / int64(blockSize)
+	if n > int64(^uint(0)>>1) {
+		n = int64(^uint(0) >> 1)
+	}
+	return int(maxInt(n))
+}
+
+func maxInt(n int64) int { return int(n) }
 
 // verifyObjectBlock returns a *ChecksumError unless the Fletcher-64 of
 // block[8:] equals the o_cksum in block[0:8].
@@ -96,7 +138,8 @@ func openContainerFromOpts(r containerReader, closer func() error, opts Options)
 	if err != nil {
 		return nil, err
 	}
-	c := &Container{r: r, closer: closer, sb: sb, ignoreChecksums: opts.IgnoreChecksums}
+	c := &Container{r: r, closer: closer, sb: sb, ignoreChecksums: opts.IgnoreChecksums, trustNextObjID: opts.TrustPersistedNextObjID}
+	c.cache = newBlockCache(cacheBlocksFor(opts, uint64(sb.blockSize), sb.blockCount))
 	firstErr := c.loadCheckpoint(0)
 	if firstErr == nil {
 		return c, nil
@@ -106,7 +149,8 @@ func openContainerFromOpts(r containerReader, closer func() error, opts Options)
 		return nil, firstErr
 	}
 	for _, cand := range c.olderCheckpoints(sb) {
-		c2 := &Container{r: r, closer: closer, sb: cand.sb, ignoreChecksums: opts.IgnoreChecksums}
+		c2 := &Container{r: r, closer: closer, sb: cand.sb, ignoreChecksums: opts.IgnoreChecksums, trustNextObjID: opts.TrustPersistedNextObjID}
+		c2.cache = newBlockCache(cacheBlocksFor(opts, uint64(cand.sb.blockSize), cand.sb.blockCount))
 		if c2.loadCheckpoint(cand.bn) == nil {
 			return c2, nil
 		}

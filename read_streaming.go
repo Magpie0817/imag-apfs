@@ -151,17 +151,17 @@ func (v *Volume) XAttrStreamReaderAt(x XAttr) (io.ReaderAt, error) {
 		return nil, fmt.Errorf("apfs: XAttrStreamReaderAt: stream xattr %q has zero stream id", x.Name)
 	}
 	var extents []containerExtent
-	visit := func(k, val []byte) error {
+	visit := func(k, val []byte) (bool, error) {
 		oid, typ, err := jKeyHeader(k)
 		if err != nil || typ != jTypeFileExt || oid != x.StreamID {
-			return nil
+			return true, nil
 		}
 		if ext, ok := decodeFileExtent(k, val); ok {
 			extents = append(extents, ext)
 		}
-		return nil
+		return true, nil
 	}
-	if err := v.traverseFSTree(visit); err != nil {
+	if err := v.visitFSTreeTypeRange(x.StreamID, jTypeFileExt, visit); err != nil {
 		return nil, err
 	}
 	sort.Slice(extents, func(i, j int) bool {

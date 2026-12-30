@@ -383,14 +383,14 @@ type fileExtentInfo struct {
 func (v *Volume) collectFileExtents(oid uint64) ([]fileExtentInfo, error) {
 	bs := v.physicalBlockSize()
 	var out []fileExtentInfo
-	err := v.traverseFSTree(func(k, val []byte) error {
+	err := v.visitFSTreeTypeRange(oid, jTypeFileExt, func(k, val []byte) (bool, error) {
 		oid2, typ, jerr := jKeyHeader(k)
 		if jerr != nil || oid2 != oid || typ != jTypeFileExt {
-			return nil
+			return true, nil
 		}
 		ext, ok := decodeFileExtent(k, val)
 		if !ok {
-			return nil
+			return true, nil
 		}
 		out = append(out, fileExtentInfo{
 			logical:    ext.logicalOffset,
@@ -398,7 +398,7 @@ func (v *Volume) collectFileExtents(oid uint64) ([]fileExtentInfo, error) {
 			physBlock:  ext.physBlock,
 			blockCount: (ext.length + bs - 1) / bs,
 		})
-		return nil
+		return true, nil
 	})
 	return out, err
 }

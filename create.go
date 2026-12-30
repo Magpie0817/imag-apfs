@@ -1010,32 +1010,23 @@ func patchParentNchildrenInList(entries []fsLeafKV, parentOID uint64) ([]fsLeafK
 // — we re-encode via encodeDirInodeValue when isRootDir is set so the
 // xfield stays consistent. For other parents we patch the existing val
 // in place, preserving timestamps / mode / xfields.
+// refreshNonRootParentNchildren bumps the parent directory's nchildren
+// after ONE new directory record was inserted under it.  Upstream counted
+// the parent's J_DIR_REC entries by walking the entire FS-tree (~35k nodes
+// / 677k records on an iOS rootfs) just to add one; the inode already
+// stores nchildren at offset 56, so read it, add 1, and patch it in place
+// (preserving owner/mode/timestamps/xfields — including for the root dir,
+// whose upstream path rebuilt a fixed synthetic inode).
+//
+// create-path callers insert exactly one drec under parentOID before calling
+// this (CreateFile / CreateSymlink / CreateDirectory / CreateHardlink /
+// compressed-file create). Delete paths call adjustParentNchildren(..., -1).
 func (v *Volume) refreshNonRootParentNchildren(parentOID, leafXID, rootPaddr uint64, isRootDir bool) error {
-	nchildren := uint32(0)
-	if err := v.traverseFSTree(func(k, val []byte) error {
-		oid, typ, jerr := jKeyHeader(k)
-		if jerr != nil {
-			return nil
-		}
-		if oid == parentOID && typ == jTypeDirRec {
-			nchildren++
-		}
-		return nil
-	}); err != nil {
-		return err
-	}
+	return v.adjustParentNchildren(parentOID, leafXID, rootPaddr, +1)
+}
+
+func (v *Volume) adjustParentNchildren(parentOID, leafXID, rootPaddr uint64, delta int64) error {
 	parentKey := encodeInodeKey(parentOID)
-	if isRootDir {
-		parentVal := encodeDirInodeValue(apfsRootDirInoNum, apfsRootDirParent, 0o40755, "root", nchildren)
-		leafPaddr, leafOID, _, err := v.descendToLeafForKey(parentKey)
-		if err != nil {
-			return err
-		}
-		return v.modifyLeafAtPaddrAndInsert(leafPaddr, leafOID, leafXID,
-			[]fsLeafKV{{key: parentKey, val: parentVal}}, rootPaddr)
-	}
-	// For a non-root parent, fetch the existing val and patch nchildren
-	// in place so timestamps and xfields are preserved.
 	_, existingVal, err := v.lookupFSTreeFirst(parentKey)
 	if err != nil {
 		return fmt.Errorf("lookup parent inode oid %d: %w", parentOID, err)
@@ -1044,6 +1035,17 @@ func (v *Volume) refreshNonRootParentNchildren(parentOID, leafXID, rootPaddr uin
 		return fmt.Errorf("parent inode val too short (%d)", len(existingVal))
 	}
 	patched := append([]byte(nil), existingVal...)
+	nchildren := binary.LittleEndian.Uint32(patched[56:60])
+	if delta < 0 {
+		d := uint32(-delta)
+		if nchildren >= d {
+			nchildren -= d
+		} else {
+			nchildren = 0
+		}
+	} else {
+		nchildren += uint32(delta)
+	}
 	binary.LittleEndian.PutUint32(patched[56:60], nchildren)
 	leafPaddr, leafOID, _, err := v.descendToLeafForKey(parentKey)
 	if err != nil {
@@ -1462,47 +1464,13 @@ func (c *Container) locateChunkZero() (*chunkZeroLocation, error) {
 // A counter of 0, or one so large that handing out an id would wrap it,
 // is refused with ErrObjectIDSpace: an id is never reused or wrapped.
 func (v *Volume) nextInodeOID() (uint64, error) {
-	if !v.scannedNextOID {
-		highest := uint64(999) // so the first allocation is 1000
-		if err := v.traverseFSTree(func(k, val []byte) error {
-			// Every record kind carries a file-system object id in its
-			// j_key_t (inode, sibling map, data stream of an xattr or an
-			// extent), so all of them floor the counter. A key too short
-			// to hold one yields id 0 and floors nothing.
-			oid, typ, _ := jKeyHeader(k)
-			if oid > highest {
-				highest = oid
-			}
-			// A J_SIBLING_LINK carries its sibling id (drawn from this same
-			// pool) in the 8 bytes after the j_key_t, and a lagging counter
-			// must clear it even when no J_SIBLING_MAP names it. The field
-			// is a raw 64-bit value: a crafted one only pushes the cursor
-			// past the last user id, which is refused below before any +1.
-			if typ == jTypeSibLink && len(k) >= 16 {
-				if sib := binary.LittleEndian.Uint64(k[8:16]); sib > highest {
-					highest = sib
-				}
-			}
-			return nil
-		}); err != nil {
-			return 0, err
-		}
-		v.allocOIDCursor = highest
-		v.scannedNextOID = true
-	}
-	// A cursor at or past the last user id cannot grant another one. The
-	// comparison is made before +1, so a crafted cursor cannot wrap it.
-	if v.allocOIDCursor >= systemObjIDMark-1 {
-		return 0, ErrObjectIDSpace
-	}
-	next := v.allocOIDCursor + 1
-
 	// The persisted counter, when this volume has an APSB on a writable
 	// container, may be ahead of the in-memory cursor (another handle on
 	// the same volume allocated, or the image was reopened).
 	var apsbPaddr uint64
 	var apsbBlock []byte
 	persist := v.apsbOID != 0 && v.c.w != nil
+	var stored uint64
 	if persist {
 		var err error
 		if apsbPaddr, err = v.c.omapLookup(v.c.containerOmap, v.apsbOID, ^uint64(0)); err != nil {
@@ -1511,13 +1479,59 @@ func (v *Volume) nextInodeOID() (uint64, error) {
 		if apsbBlock, err = v.c.readBlock(apsbPaddr); err != nil {
 			return 0, fmt.Errorf("apfs: next object id: read APSB at paddr %d: %w", apsbPaddr, err)
 		}
-		stored := binary.LittleEndian.Uint64(apsbBlock[apsbNextObjIDOff : apsbNextObjIDOff+8])
+		stored = binary.LittleEndian.Uint64(apsbBlock[apsbNextObjIDOff : apsbNextObjIDOff+8])
 		if stored == 0 {
 			return 0, fmt.Errorf("%w: apfs_next_obj_id is 0", ErrObjectIDSpace)
 		}
-		if stored > next {
-			next = stored
+	}
+	if !v.scannedNextOID {
+		if persist && stored >= 1000 && v.c.trustNextObjID {
+			// imag-apfs fork: Apple's volumes persist an authoritative
+			// apfs_next_obj_id that is always past every allocated object id
+			// (an iOS rootfs has ~200k inodes; scanning the whole FS tree
+			// just to find the maximum cost ~37 s per session). Trust the
+			// persisted counter and skip the full-tree scan; synthetic
+			// containers (counter 0, or not yet past the initial 999) still
+			// take the scan below.
+			v.allocOIDCursor = stored - 1
+			v.scannedNextOID = true
+		} else {
+			highest := uint64(999) // so the first allocation is 1000
+			if err := v.traverseFSTree(func(k, val []byte) error {
+				// Every record kind carries a file-system object id in its
+				// j_key_t (inode, sibling map, data stream of an xattr or an
+				// extent), so all of them floor the counter. A key too short
+				// to hold one yields id 0 and floors nothing.
+				oid, typ, _ := jKeyHeader(k)
+				if oid > highest {
+					highest = oid
+				}
+				// A J_SIBLING_LINK carries its sibling id (drawn from this same
+				// pool) in the 8 bytes after the j_key_t, and a lagging counter
+				// must clear it even when no J_SIBLING_MAP names it. The field
+				// is a raw 64-bit value: a crafted one only pushes the cursor
+				// past the last user id, which is refused below before any +1.
+				if typ == jTypeSibLink && len(k) >= 16 {
+					if sib := binary.LittleEndian.Uint64(k[8:16]); sib > highest {
+						highest = sib
+					}
+				}
+				return nil
+			}); err != nil {
+				return 0, err
+			}
+			v.allocOIDCursor = highest
+			v.scannedNextOID = true
 		}
+	}
+	// A cursor at or past the last user id cannot grant another one. The
+	// comparison is made before +1, so a crafted cursor cannot wrap it.
+	if v.allocOIDCursor >= systemObjIDMark-1 {
+		return 0, ErrObjectIDSpace
+	}
+	next := v.allocOIDCursor + 1
+	if persist && stored > next {
+		next = stored
 	}
 	// An object id is 60 bits wide (OBJ_ID_MASK) and the ids from
 	// SYSTEM_OBJ_ID_MARK up are reserved for the system (Apple File System

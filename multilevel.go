@@ -1364,6 +1364,79 @@ func (v *Volume) computeTreeLongestKV(extra []fsLeafKV) (uint32, uint32, error) 
 	return longestKey, longestVal, nil
 }
 
+// fsTreeMeta is the tree-wide bookkeeping fsck cross-checks against the
+// root btree_info trailer, gathered in ONE walk (imag-apfs fork).
+type fsTreeMeta struct {
+	keyCount     uint64
+	nodeCount    uint64
+	longestKey   uint32
+	longestVal   uint32
+	hasEmptyLeaf bool
+}
+
+// computeFSTreeMeta walks the FS-tree once and returns key count, node
+// count (root included), longest key/value byte lengths, and whether any
+// leaf is empty.  Upstream computed these with three separate full-tree
+// traversals (prune probe, longestKV, counts) and stamped nodeCount =
+// 1+len(rootEntries), which is only right for 2-level trees; on the
+// 4-level iOS 12 rootfs that wrote nodeCount=5 instead of 35478.
+func (v *Volume) computeFSTreeMeta() (fsTreeMeta, error) {
+	m := fsTreeMeta{nodeCount: 1}
+	var walk func(n *btreeNode, info *btreeInfo, g *btreeGuard) error
+	walk = func(n *btreeNode, info *btreeInfo, g *btreeGuard) error {
+		r, err := newNodeReader(n, info)
+		if err != nil {
+			return err
+		}
+		if n.IsLeaf() {
+			if r.EntryCount() == 0 {
+				m.hasEmptyLeaf = true
+			}
+			for i := 0; i < r.EntryCount(); i++ {
+				k, err := r.keyAt(i)
+				if err != nil {
+					return err
+				}
+				val, err := r.valueAt(i)
+				if err != nil {
+					return err
+				}
+				m.keyCount++
+				if uint32(len(k)) > m.longestKey {
+					m.longestKey = uint32(len(k))
+				}
+				if uint32(len(val)) > m.longestVal {
+					m.longestVal = uint32(len(val))
+				}
+			}
+			return nil
+		}
+		for i := 0; i < r.EntryCount(); i++ {
+			block, paddr, err := v.readFSChildBlock(r, i)
+			if err != nil {
+				return err
+			}
+			child, err := readBTreeNode(block)
+			if err != nil {
+				return err
+			}
+			cg, err := g.descend(n, child, paddr)
+			if err != nil {
+				return err
+			}
+			m.nodeCount++
+			if err := walk(child, info, cg); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := walk(v.rootNode, v.rootInfo, newBTreeGuard()); err != nil {
+		return fsTreeMeta{}, err
+	}
+	return m, nil
+}
+
 // refreshRoot rebuilds the FS-tree root index node from the current
 // state of its direct children. For a level-1 root the children are
 // leaves and the index key is each leaf's first key. For a level-2+
@@ -1379,22 +1452,35 @@ func (v *Volume) refreshRoot(rootPaddr uint64) error {
 		return nil
 	}
 	bs := v.physicalBlockSize()
-	// First sweep: prune any subtree whose every reachable leaf is
-	// empty. Per-leaf deletes leave empty leaves in place (their
-	// blocks aren't freed; the writer doesn't yet track FS-tree
-	// frees), so without this pass `leftmostKeyInSubtree` would
-	// stumble into one of them when rebuilding the root index. The
-	// pruner rewrites internal nodes in place when their TOC changes,
-	// so reload the in-memory root before reading it below.
-	rootXIDForPrune := v.rootNode.hdr.xid
-	if _, err := v.pruneEmptySubtreeChildren(rootPaddr, true, rootXIDForPrune); err != nil {
-		return fmt.Errorf("apfs: refreshRoot: prune: %w", err)
+	// One walk gathers everything the root trailer needs (counts, longest
+	// key/val) and tells us whether any leaf went empty since the last
+	// delete.  Only then do we pay for the pruning pass; inserts on a
+	// healthy tree skip it entirely.
+	meta, err := v.computeFSTreeMeta()
+	if err != nil {
+		return fmt.Errorf("apfs: refreshRoot: meta: %w", err)
 	}
-	if err := v.reloadRoot(rootPaddr); err != nil {
-		return fmt.Errorf("apfs: refreshRoot: reload after prune: %w", err)
-	}
-	if v.rootNode.IsLeaf() {
-		return nil
+	if meta.hasEmptyLeaf {
+		// Prune any subtree whose every reachable leaf is empty: per-leaf
+		// deletes leave empty leaves in place (their blocks aren't freed;
+		// the writer doesn't yet track FS-tree frees), so without this pass
+		// `leftmostKeyInSubtree` would stumble into one when rebuilding
+		// the root index.  The pruner rewrites internal nodes in place, so
+		// reload and re-walk before reading the root below.
+		rootXIDForPrune := v.rootNode.hdr.xid
+		if _, err := v.pruneEmptySubtreeChildren(rootPaddr, true, rootXIDForPrune); err != nil {
+			return fmt.Errorf("apfs: refreshRoot: prune: %w", err)
+		}
+		if err := v.reloadRoot(rootPaddr); err != nil {
+			return fmt.Errorf("apfs: refreshRoot: reload after prune: %w", err)
+		}
+		if v.rootNode.IsLeaf() {
+			return nil
+		}
+		meta, err = v.computeFSTreeMeta()
+		if err != nil {
+			return fmt.Errorf("apfs: refreshRoot: meta after prune: %w", err)
+		}
 	}
 	r, err := newNodeReader(v.rootNode, v.rootInfo)
 	if err != nil {
@@ -1454,14 +1540,8 @@ func (v *Volume) refreshRoot(rootPaddr uint64) error {
 		}
 		return v.reloadRoot(rootPaddr)
 	}
-	longestKey, longestVal, err := v.computeTreeLongestKV(nil)
-	if err != nil {
-		return err
-	}
-	keyCount, nodeCount, err := v.computeTreeCounts(rootEntries)
-	if err != nil {
-		return err
-	}
+	longestKey, longestVal := meta.longestKey, meta.longestVal
+	keyCount, nodeCount := meta.keyCount, meta.nodeCount
 	rootBlock, err := emitFSTreeInternalExplicit(rootEntries, int(bs), v.apsb.rootTreeOID, rootXID, v.rootNode.level, true, longestKey, longestVal, keyCount, nodeCount)
 	if err == nil {
 		if _, werr := v.c.w.WriteAt(rootBlock, int64(rootPaddr*bs)); werr != nil {

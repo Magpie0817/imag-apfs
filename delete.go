@@ -119,27 +119,22 @@ func (v *Volume) deleteFileLocked(parentOID uint64, name string) error {
 		key []byte
 	}
 	var toRemove []recordToRemove
-	if err := v.traverseFSTree(func(k, val []byte) error {
-		oid, typ, jerr := jKeyHeader(k)
-		if jerr != nil {
-			return nil
-		}
-		if oid != fileOID {
-			return nil
-		}
-		switch typ {
-		case jTypeInode, jTypeFileExt, jTypeDStreamID, jTypeXattr:
+	// imag-apfs fork: four bounded (oid, type) range scans instead of one
+	// full-tree walk over every record in the volume.
+	for _, typ := range []uint8{jTypeInode, jTypeFileExt, jTypeDStreamID, jTypeXattr} {
+		ty := typ
+		if err := v.visitFSTreeTypeRange(fileOID, ty, func(k, val []byte) (bool, error) {
 			toRemove = append(toRemove, recordToRemove{key: append([]byte(nil), k...)})
-		}
-		if typ == jTypeFileExt {
-			if ext, ok := decodeFileExtent(k, val); ok {
-				blocks := (ext.length + bs - 1) / bs
-				extents = append(extents, extentInfo{physBlock: ext.physBlock, blockCount: blocks})
+			if ty == jTypeFileExt {
+				if ext, ok := decodeFileExtent(k, val); ok {
+					blocks := (ext.length + bs - 1) / bs
+					extents = append(extents, extentInfo{physBlock: ext.physBlock, blockCount: blocks})
+				}
 			}
+			return true, nil
+		}); err != nil {
+			return fmt.Errorf("apfs: DeleteFile: enumerate records: %w", err)
 		}
-		return nil
-	}); err != nil {
-		return fmt.Errorf("apfs: DeleteFile: enumerate records: %w", err)
 	}
 	// Add the drec key (keyed under parentOID, not fileOID).
 	toRemove = append(toRemove, recordToRemove{key: append([]byte(nil), drecKey...)})
@@ -208,14 +203,13 @@ func (v *Volume) deleteFileLocked(parentOID uint64, name string) error {
 				return fmt.Errorf("apfs: DeleteFile: remove key from leaf: %w", err)
 			}
 		}
-		// Refresh parent's nchildren via the same per-tree counting we
-		// use during creation (ensures correctness after the deletion).
+		// Refresh parent's nchildren: one drec was removed.
 		if parentOID == apfsRootDirInoNum {
-			if err := v.refreshNonRootParentNchildren(apfsRootDirInoNum, leafXID, rootPaddr, true); err != nil {
+			if err := v.adjustParentNchildren(apfsRootDirInoNum, leafXID, rootPaddr, -1); err != nil {
 				return fmt.Errorf("apfs: DeleteFile: refresh root inode: %w", err)
 			}
 		} else {
-			if err := v.refreshNonRootParentNchildren(parentOID, leafXID, rootPaddr, false); err != nil {
+			if err := v.adjustParentNchildren(parentOID, leafXID, rootPaddr, -1); err != nil {
 				return fmt.Errorf("apfs: DeleteFile: refresh parent: %w", err)
 			}
 		}
@@ -383,13 +377,13 @@ func (v *Volume) deleteHardlinkAlias(parentOID uint64, name string, fileOID uint
 			return fmt.Errorf("apfs: DeleteFile (alias): rewrite survivor drec: %w", err)
 		}
 	}
-	// Refresh parent's nchildren.
+	// Refresh parent's nchildren: one alias drec was removed.
 	if parentOID == apfsRootDirInoNum {
-		if err := v.refreshNonRootParentNchildren(apfsRootDirInoNum, leafXID, rootPaddr, true); err != nil {
+		if err := v.adjustParentNchildren(apfsRootDirInoNum, leafXID, rootPaddr, -1); err != nil {
 			return fmt.Errorf("apfs: DeleteFile (alias): refresh root inode: %w", err)
 		}
 	} else {
-		if err := v.refreshNonRootParentNchildren(parentOID, leafXID, rootPaddr, false); err != nil {
+		if err := v.adjustParentNchildren(parentOID, leafXID, rootPaddr, -1); err != nil {
 			return fmt.Errorf("apfs: DeleteFile (alias): refresh parent: %w", err)
 		}
 	}
@@ -406,18 +400,14 @@ func (v *Volume) deleteHardlinkAlias(parentOID uint64, name string, fileOID uint
 func (v *Volume) findSiblingID(fileOID, targetParent uint64, targetName string) (uint64, error) {
 	var found uint64
 	var hit bool
-	err := v.traverseFSTree(func(k, val []byte) error {
-		oid, typ, jerr := jKeyHeader(k)
-		if jerr != nil || oid != fileOID || typ != jTypeSibLink {
-			return nil
-		}
+	err := v.visitFSTreeTypeRange(fileOID, jTypeSibLink, func(k, val []byte) (bool, error) {
 		if len(k) < 16 || len(val) < 10 {
-			return nil
+			return true, nil
 		}
 		parentID := binary.LittleEndian.Uint64(val[0:8])
 		nameLen := int(binary.LittleEndian.Uint16(val[8:10]))
 		if 10+nameLen > len(val) {
-			return nil
+			return true, nil
 		}
 		rawName := val[10 : 10+nameLen]
 		if i := bytesIndexByte(rawName, 0); i >= 0 {
@@ -427,7 +417,7 @@ func (v *Volume) findSiblingID(fileOID, targetParent uint64, targetName string) 
 			found = binary.LittleEndian.Uint64(k[8:16])
 			hit = true
 		}
-		return nil
+		return true, nil
 	})
 	if err != nil {
 		return 0, fmt.Errorf("findSiblingID: traverse: %w", err)
@@ -453,22 +443,18 @@ type survivingSibling struct {
 // survivor is found — both indicate inconsistent on-disk state.
 func (v *Volume) findSurvivingSibling(fileOID, excludeSibID uint64) (survivingSibling, error) {
 	var survivors []survivingSibling
-	err := v.traverseFSTree(func(k, val []byte) error {
-		oid, typ, jerr := jKeyHeader(k)
-		if jerr != nil || oid != fileOID || typ != jTypeSibLink {
-			return nil
-		}
+	err := v.visitFSTreeTypeRange(fileOID, jTypeSibLink, func(k, val []byte) (bool, error) {
 		if len(k) < 16 || len(val) < 10 {
-			return nil
+			return true, nil
 		}
 		sibID := binary.LittleEndian.Uint64(k[8:16])
 		if sibID == excludeSibID {
-			return nil
+			return true, nil
 		}
 		parentID := binary.LittleEndian.Uint64(val[0:8])
 		nameLen := int(binary.LittleEndian.Uint16(val[8:10]))
 		if 10+nameLen > len(val) {
-			return nil
+			return true, nil
 		}
 		rawName := val[10 : 10+nameLen]
 		if i := bytesIndexByte(rawName, 0); i >= 0 {
@@ -479,7 +465,7 @@ func (v *Volume) findSurvivingSibling(fileOID, excludeSibID uint64) (survivingSi
 			name:      string(rawName),
 			siblingID: sibID,
 		})
-		return nil
+		return true, nil
 	})
 	if err != nil {
 		return survivingSibling{}, fmt.Errorf("findSurvivingSibling: traverse: %w", err)
@@ -818,15 +804,9 @@ func (v *Volume) DeleteDirectory(parentOID uint64, name string) error {
 	// 3. Count children: any J_DIR_REC with parent = dirOID. POSIX
 	//    rmdir refuses non-empty directories.
 	nchildren := uint32(0)
-	if err := v.traverseFSTree(func(k, val []byte) error {
-		oid, typ, jerr := jKeyHeader(k)
-		if jerr != nil {
-			return nil
-		}
-		if oid == dirOID && typ == jTypeDirRec {
-			nchildren++
-		}
-		return nil
+	if err := v.visitFSTreeTypeRange(dirOID, jTypeDirRec, func(k, val []byte) (bool, error) {
+		nchildren++
+		return false, nil // one child is enough to refuse; stop early
 	}); err != nil {
 		return fmt.Errorf("apfs: DeleteDirectory: count children: %w", err)
 	}
@@ -838,23 +818,14 @@ func (v *Volume) DeleteDirectory(parentOID uint64, name string) error {
 	// 4. Enumerate the records to remove: the inode + any xattrs. Drec
 	//    is added separately below (its key is under parentOID, not dirOID).
 	keysOnly := [][]byte{drecKey}
-	if err := v.traverseFSTree(func(k, val []byte) error {
-		oid, typ, jerr := jKeyHeader(k)
-		if jerr != nil {
-			return nil
-		}
-		if oid != dirOID {
-			return nil
-		}
-		switch typ {
-		case jTypeInode, jTypeXattr:
+	for _, typ := range []uint8{jTypeInode, jTypeXattr} {
+		if err := v.visitFSTreeTypeRange(dirOID, typ, func(k, val []byte) (bool, error) {
 			keysOnly = append(keysOnly, append([]byte(nil), k...))
+			return true, nil
+		}); err != nil {
+			return fmt.Errorf("apfs: DeleteDirectory: enumerate records: %w", err)
 		}
-		return nil
-	}); err != nil {
-		return fmt.Errorf("apfs: DeleteDirectory: enumerate records: %w", err)
 	}
-
 	// 5. Remove records. Single-leaf path: filter + re-emit. Multi-level:
 	//    dispatch each key to its containing leaf.
 	if v.rootNode.IsLeaf() {
@@ -893,11 +864,11 @@ func (v *Volume) DeleteDirectory(parentOID uint64, name string) error {
 			}
 		}
 		if parentOID == apfsRootDirInoNum {
-			if err := v.refreshNonRootParentNchildren(apfsRootDirInoNum, leafXID, rootPaddr, true); err != nil {
+			if err := v.adjustParentNchildren(apfsRootDirInoNum, leafXID, rootPaddr, -1); err != nil {
 				return fmt.Errorf("apfs: DeleteDirectory: refresh root inode: %w", err)
 			}
 		} else {
-			if err := v.refreshNonRootParentNchildren(parentOID, leafXID, rootPaddr, false); err != nil {
+			if err := v.adjustParentNchildren(parentOID, leafXID, rootPaddr, -1); err != nil {
 				return fmt.Errorf("apfs: DeleteDirectory: refresh parent: %w", err)
 			}
 		}

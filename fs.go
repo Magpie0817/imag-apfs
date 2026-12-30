@@ -156,6 +156,14 @@ type Container struct {
 	// ignoreChecksums disables o_cksum verification in readBlock (forensic
 	// opt-out, Options.IgnoreChecksums). Off by default.
 	ignoreChecksums bool
+	// cache is the block LRU (imag-apfs fork). Nil disables caching.
+	cache *blockCache
+	// omapCache memoises OMAP lookups (key: omap tree, oid, xid). Cleared
+	// on every write; guarded by omapMu (readers hold c.mu.RLock only).
+	omapMu    sync.Mutex
+	omapCache map[omapCacheKey]uint64
+	// trustNextObjID mirrors Options.TrustPersistedNextObjID.
+	trustNextObjID bool
 }
 
 // readFSChildBlock resolves a virtual child OID stored in entry idx of
@@ -430,6 +438,15 @@ func (c *Container) readBlockRaw(bn uint64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if !c.ignoreChecksums {
+		if cached, ok := c.cache.get(bn); ok {
+			// Copy: callers of readBlockRaw may mutate the block in place
+			// before writing it back; the cache must stay pristine.
+			out := make([]byte, len(cached))
+			copy(out, cached)
+			return out, nil
+		}
+	}
 	buf := make([]byte, bs)
 	if _, err := c.r.ReadAt(buf, off); err != nil {
 		return nil, err
@@ -438,6 +455,11 @@ func (c *Container) readBlockRaw(bn uint64) ([]byte, error) {
 		if err := c.fsCrypt.decryptBlocks(buf, bn); err != nil {
 			return nil, err
 		}
+	}
+	if c.cache != nil && !c.ignoreChecksums {
+		stored := make([]byte, len(buf))
+		copy(stored, buf)
+		c.cache.put(bn, stored)
 	}
 	return buf, nil
 }
@@ -482,6 +504,17 @@ func (c *Container) omapLookup(omap *omapPhys, oid, xidWanted uint64) (paddr uin
 	if omap == nil || omap.treeOID == 0 {
 		return 0, fmt.Errorf("apfs: omap not loaded")
 	}
+	key := omapCacheKey{tree: omap.treeOID, oid: oid, xid: xidWanted}
+	if !c.ignoreChecksums {
+		c.omapMu.Lock()
+		if c.omapCache != nil {
+			if p, ok := c.omapCache[key]; ok {
+				c.omapMu.Unlock()
+				return p, nil
+			}
+		}
+		c.omapMu.Unlock()
+	}
 	rootBlock, err := c.readBlock(omap.treeOID)
 	if err != nil {
 		return 0, fmt.Errorf("apfs: omap root: %w", err)
@@ -496,7 +529,21 @@ func (c *Container) omapLookup(omap *omapPhys, oid, xidWanted uint64) (paddr uin
 	}
 	g := newBTreeGuard()
 	g.visited.Add(omap.treeOID) // the root node we are already standing on
-	return c.omapLookupInNode(root, info, oid, xidWanted, g)
+	paddr, err = c.omapLookupInNode(root, info, oid, xidWanted, g)
+	if err != nil {
+		return 0, err
+	}
+	// Only cache successful lookups; xidWanted is part of the key so a
+	// later view asking for an older snapshot never sees a newer mapping.
+	if paddr != 0 && oid != 0 && !c.ignoreChecksums {
+		c.omapMu.Lock()
+		if c.omapCache == nil {
+			c.omapCache = make(map[omapCacheKey]uint64, 1024)
+		}
+		c.omapCache[key] = paddr
+		c.omapMu.Unlock()
+	}
+	return paddr, nil
 }
 
 // omapLookupInNode performs a key search within a B-tree node. For the
@@ -1180,18 +1227,18 @@ func (v *Volume) ListXAttrs(owner Inode) ([]XAttr, error) {
 	v.c.mu.RLock()
 	defer v.c.mu.RUnlock()
 	var out []XAttr
-	visit := func(k, val []byte) error {
+	visit := func(k, val []byte) (bool, error) {
 		oid, typ, err := jKeyHeader(k)
 		if err != nil || typ != jTypeXattr || oid != owner.ID {
-			return nil
+			return true, nil
 		}
 		x, ok := decodeXAttr(oid, k, val)
 		if ok {
 			out = append(out, x)
 		}
-		return nil
+		return true, nil
 	}
-	if err := v.traverseFSTree(visit); err != nil {
+	if err := v.visitFSTreeTypeRange(owner.ID, jTypeXattr, visit); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -1213,17 +1260,17 @@ func (v *Volume) ReadXAttrStream(x XAttr) ([]byte, error) {
 		return nil, fmt.Errorf("apfs: stream xattr %q has zero stream id", x.Name)
 	}
 	var extents []containerExtent
-	visit := func(k, val []byte) error {
+	visit := func(k, val []byte) (bool, error) {
 		oid, typ, err := jKeyHeader(k)
 		if err != nil || typ != jTypeFileExt || oid != x.StreamID {
-			return nil
+			return true, nil
 		}
 		if ext, ok := decodeFileExtent(k, val); ok {
 			extents = append(extents, ext)
 		}
-		return nil
+		return true, nil
 	}
-	if err := v.traverseFSTree(visit); err != nil {
+	if err := v.visitFSTreeTypeRange(x.StreamID, jTypeFileExt, visit); err != nil {
 		return nil, err
 	}
 	sort.Slice(extents, func(i, j int) bool {
@@ -1352,18 +1399,18 @@ func (v *Volume) ListSiblings(owner Inode) ([]Sibling, error) {
 	v.c.mu.RLock()
 	defer v.c.mu.RUnlock()
 	var out []Sibling
-	visit := func(k, val []byte) error {
+	visit := func(k, val []byte) (bool, error) {
 		oid, typ, err := jKeyHeader(k)
 		if err != nil || typ != jTypeSibLink || oid != owner.ID {
-			return nil
+			return true, nil
 		}
 		s, ok := decodeSibling(oid, k, val)
 		if ok {
 			out = append(out, s)
 		}
-		return nil
+		return true, nil
 	}
-	if err := v.traverseFSTree(visit); err != nil {
+	if err := v.visitFSTreeTypeRange(owner.ID, jTypeSibLink, visit); err != nil {
 		return nil, err
 	}
 	return out, nil

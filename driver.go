@@ -282,14 +282,14 @@ func (d *driver) listDirLocked(path string) ([]filesystem.DirEntry, error) {
 		parentOID = apfsRootDirInoNum
 	}
 	var out []filesystem.DirEntry
-	err = d.v.traverseFSTree(func(k, val []byte) error {
+	err = d.v.visitFSTreeTypeRange(parentOID, jTypeDirRec, func(k, val []byte) (bool, error) {
 		oid, typ, err := jKeyHeader(k)
 		if err != nil || oid != parentOID || typ != jTypeDirRec {
-			return nil
+			return true, nil
 		}
 		name := drecNameFromKey(k)
 		if name == "" {
-			return nil
+			return true, nil
 		}
 		var childOID uint64
 		if len(val) >= 8 {
@@ -302,7 +302,7 @@ func (d *driver) listDirLocked(path string) ([]filesystem.DirEntry, error) {
 			ft = drecTypeToDT(drecType)
 		}
 		out = append(out, filesystem.NewDirEntry(childOID, name, ft))
-		return nil
+		return true, nil
 	})
 	if err != nil {
 		return nil, err
