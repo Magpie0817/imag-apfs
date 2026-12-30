@@ -1478,16 +1478,31 @@ func compareFSKey(candidate, target []byte) int {
 	if cType > tType {
 		return 1
 	}
-	if cType == uint64(jTypeDirRec) && len(candidate) >= 12 && len(target) >= 12 {
-		cHash := binary.LittleEndian.Uint32(candidate[8:12])
-		tHash := binary.LittleEndian.Uint32(target[8:12])
-		if cHash < tHash {
-			return -1
+	if cType == uint64(jTypeDirRec) && len(candidate) >= 10 && len(target) >= 10 {
+		// imag-apfs fork: hashed (case-insensitive volumes) and unhashed
+		// (case-sensitive volumes, e.g. iOS rootfs) drec keys.
+		cHashed := isHashedDrecKey(candidate)
+		tHashed := isHashedDrecKey(target)
+		if cHashed && tHashed && len(candidate) >= 12 && len(target) >= 12 {
+			cHash := binary.LittleEndian.Uint32(candidate[8:12])
+			tHash := binary.LittleEndian.Uint32(target[8:12])
+			if cHash < tHash {
+				return -1
+			}
+			if cHash > tHash {
+				return 1
+			}
+			return bytes.Compare(candidate[12:], target[12:])
 		}
-		if cHash > tHash {
-			return 1
+		if !cHashed && !tHashed {
+			// Unhashed: order by the NUL-terminated name, byte-wise
+			// (case- and normalization-sensitive).
+			if cmp := bytes.Compare(candidate[10:], target[10:]); cmp != 0 {
+				return cmp
+			}
+			return bytes.Compare(candidate, target)
 		}
-		return bytes.Compare(candidate[12:], target[12:])
+		return bytes.Compare(candidate, target)
 	}
 	if cType == uint64(jTypeXattr) && len(candidate) >= 10 && len(target) >= 10 {
 		// J_XATTR keys: 2-byte name_len then name bytes. fsck_apfs's

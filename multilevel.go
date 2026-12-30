@@ -1047,7 +1047,16 @@ func emitOMAPInternalRootAtLevel(ownPaddr, xid uint64, entries []omapIndexEntry,
 func emitFSTreeInternalExplicit(entries []fsLeafKV, blockSize int, oid, xid uint64, level uint16, isRoot bool, treeLongestKey, treeLongestVal uint32, treeKeyCount, treeNodeCount uint64) ([]byte, error) {
 	sortLeafEntries(entries)
 	block := make([]byte, blockSize)
-	encodeObjHeader(block, oid, xid, objTypeBTree, uint32(objTypeFSTree), objStorageVirtual)
+	// imag-apfs fork fix: only the ROOT internal node has object type
+	// BTREE (0x2); non-root internal nodes must stay BTREE_NODE (0x3).
+	// Upstream always wrote objTypeBTree here, which corrupted every
+	// ancestor node re-emitted during a real-image insert (rustyAPFS:
+	// "object at block 12209 has type 0x2, expected 0x3").
+	objType := uint16(objTypeBTree)
+	if !isRoot {
+		objType = objTypeBTreeNode
+	}
+	encodeObjHeader(block, oid, xid, objType, uint32(objTypeFSTree), objStorageVirtual)
 	off := objPhysSize
 	flags := uint16(0)
 	if isRoot {

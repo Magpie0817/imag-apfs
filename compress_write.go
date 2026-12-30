@@ -156,7 +156,7 @@ func (v *Volume) createFileCompressed(parentOID uint64, name string, data []byte
 
 	records := []fsLeafKV{
 		{key: encodeInodeKey(newOID), val: encodeCompressedInodeValue(newOID, parentOID, rep.uncompressedSize, 0o100644, rep.rsrcFork != nil)},
-		{key: encodeDrecKey(parentOID, name), val: encodeDrecValue(newOID, drecTypeRegFile)},
+		{key: v.drecKey(parentOID, name), val: encodeDrecValue(newOID, drecTypeRegFile)},
 		{key: encodeXattrKey(newOID, decmpfsXAttrName), val: encodeXattrEmbeddedValue(rep.decmpfsPayload)},
 	}
 	if rep.rsrcFork != nil {
@@ -453,7 +453,7 @@ func (v *Volume) insertNewInodeRecordsLocked(newRecords []fsLeafKV, parentOID ui
 		all = append(all, existing...)
 		all = append(all, newRecords...)
 		if rebindToRoot {
-			all = upsertRootDir(all)
+			all = upsertRootDir(all, v.hashedDrecKeys())
 		} else {
 			all, err = patchParentNchildrenInList(all, parentOID)
 			if err != nil {

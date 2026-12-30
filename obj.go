@@ -253,6 +253,7 @@ type apsbSuperblock struct {
 	volumeName        string
 	uuid              [16]byte
 	fsFlags           uint64 // apfs_fs_flags (APSB +0x108): APFS_FS_UNENCRYPTED, APFS_FS_ONEKEY, …
+	incompatFeatures  uint64 // apfs_incompatible_features (APSB +0x38); 0 = case-sensitive volume
 }
 
 // snapMetaIsPhysical reports whether the snap-meta tree is stored
@@ -284,6 +285,7 @@ func readAPSB(block []byte) (*apsbSuperblock, error) {
 	//   +0x90  apfs_extentref_tree_oid
 	//   +0x98  apfs_snap_meta_tree_oid
 	sb := &apsbSuperblock{
+		incompatFeatures:  binary.LittleEndian.Uint64(block[0x38:0x40]),
 		omapOID:           binary.LittleEndian.Uint64(block[0x80:0x88]),
 		rootTreeOID:       binary.LittleEndian.Uint64(block[0x88:0x90]),
 		extentRefOID:      binary.LittleEndian.Uint64(block[0x90:0x98]),

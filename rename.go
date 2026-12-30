@@ -83,7 +83,7 @@ func (v *Volume) Rename(oldParentOID uint64, oldName string, newParentOID uint64
 	}
 
 	// 1. Look up the old drec → file_id + drec_val.
-	oldDrecKey := encodeDrecKey(oldParentOID, oldName)
+	oldDrecKey := v.drecKey(oldParentOID, oldName)
 	_, oldDrecVal, err := v.renameLookup(oldDrecKey)
 	if err != nil {
 		return fmt.Errorf("apfs: Rename: lookup source drec %q under %d: %w", oldName, oldParentOID, err)
@@ -121,7 +121,7 @@ func (v *Volume) Rename(oldParentOID uint64, oldName string, newParentOID uint64
 	//    do this in two steps (delete then insert) since the writer
 	//    has no atomic-replace primitive. Directory destinations and
 	//    multi-link destinations are rejected.
-	newDrecKey := encodeDrecKey(newParentOID, newName)
+	newDrecKey := v.drecKey(newParentOID, newName)
 	if _, existingDrecVal, lookErr := v.renameLookup(newDrecKey); lookErr == nil {
 		if len(existingDrecVal) < 8 {
 			return fmt.Errorf("apfs: Rename: destination drec val too short")
@@ -193,7 +193,7 @@ func (v *Volume) Rename(oldParentOID uint64, oldName string, newParentOID uint64
 		filtered = upsertEntry(filtered, inodeKey, updatedInodeVal)
 		// Refresh affected parents' nchildren in the upsert pass.
 		if oldParentOID == apfsRootDirInoNum || newParentOID == apfsRootDirInoNum {
-			filtered = upsertRootDir(filtered)
+			filtered = upsertRootDir(filtered, v.hashedDrecKeys())
 		}
 		// Patch any non-root parents that are present in this leaf.
 		if oldParentOID != apfsRootDirInoNum {

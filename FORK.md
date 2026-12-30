@@ -36,8 +36,28 @@ entries).  The iMag project needs to edit real iPhone rootfs images on Windows
   relative to `0x104`, raw chunks prefixed with `0xFF`.  The legacy 16-byte
   header layout is kept as a fallback.  `ReadFileTransparent` now decodes the
   real files above end-to-end.
-- (in progress) real-rootfs write support: multi-chunk allocator,
-  case-sensitive drec write, B-tree/OMAP commit fixes on real images.
+- **Real-rootfs write support (first milestone, verified on iOS 12.0 rootfs)**:
+  - `drec_mode.go` + `fs.go`/`obj.go`: case-sensitive volumes (`APSB incompat
+    & 0x9 == 0`, every iOS rootfs) now get unhashed `j_drec_key_t`
+    (`j_key + u16 name_len + name + NUL`) on create/rename/delete/lookup, and
+    `compareFSKey` orders hashed and unhashed drec keys by their own shape.
+    `readAPSB` records `apfs_incompatible_features`.
+  - `alloc_chunks.go` + `create.go`: multi-chunk spaceman allocator. Resolves
+    the live spaceman through the checkpoint-map, reads the CIB list, finds
+    the first chunk with a contiguous run of `n` free bits in its raw chunk
+    bitmap, sets the bits, decrements `ci_free_count` and
+    `sm_dev[0].sm_free_count`, and seals the rewritten blocks.
+    `markBlocksAllocated` is chunk-aware and idempotent (no double count).
+  - `multilevel.go`: non-root internal FS-tree nodes are written with object
+    type `BTREE_NODE` (0x3) instead of `BTREE` (0x2); only the tree root
+    carries `BTREE`.
+  - Verified: `CreateFile("/imagxhci_probe.txt", 37 B)` + `Commit()` on a copy
+    of the 4.6 GB iOS 12.0 rootfs, then read back both by this library and by
+    an independent Rust implementation (rustyAPFS v1.0.1 `ls` / `cat`):
+    file present with mode 0644, parent 2, correct content, rest of the tree
+    intact (`cat /imagxhci_probe.txt` matches).
+  - Still slow on real images: CreateFile takes ~106 s (tree walk/rebuild is
+    O(whole tree) with uncached block reads) — caching is the next step.
 - (planned) `cmd/imag-apfs` CLI: `info`, `free`, `ls`, `cat`, `create`,
   `overwrite`, `extract`, plus UDIF (DMG) read/write on top.
 

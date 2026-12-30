@@ -318,7 +318,7 @@ func buildEmptyContainerBlocks(volumeLabel string, totalBlocks uint64) [][]byte 
 	// `mount_apfs` returns EINVAL because oid=2 (root) cannot be
 	// resolved — the kext cross-checks `apfs_root_tree_oid` against the
 	// records inside the tree.
-	if leaf, err := emitFSTreeLeaf(upsertRootDir(nil), 4096); err == nil {
+	if leaf, err := emitFSTreeLeaf(upsertRootDir(nil, true), 4096); err == nil {
 		copy(out[formatFSTreeRootBlock], leaf)
 	}
 	encodeEmptyPhysicalBTree(out[formatSnapMetaTreeRootBlock], formatSnapMetaTreeRootBlock, objTypeSnapMetaTree)

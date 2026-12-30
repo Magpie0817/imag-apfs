@@ -75,7 +75,7 @@ func (v *Volume) deleteFileLocked(parentOID uint64, name string) error {
 	}
 
 	// 1. Look up the drec under (parentOID, name) to learn the file's oid.
-	drecKey := encodeDrecKey(parentOID, name)
+	drecKey := v.drecKey(parentOID, name)
 	_, drecVal, err := v.lookupFSTreeFirst(drecKey)
 	if err != nil {
 		return fmt.Errorf("apfs: DeleteFile: drec %q under parent %d: %w", name, parentOID, err)
@@ -179,7 +179,7 @@ func (v *Volume) deleteFileLocked(parentOID uint64, name string) error {
 		// matters when parent != root because upsertRootDir handles the
 		// root specially).
 		if parentOID == apfsRootDirInoNum {
-			filtered = upsertRootDir(filtered)
+			filtered = upsertRootDir(filtered, v.hashedDrecKeys())
 		} else {
 			var perr error
 			filtered, perr = patchParentNchildrenInList(filtered, parentOID)
@@ -310,7 +310,7 @@ func (v *Volume) deleteHardlinkAlias(parentOID uint64, name string, fileOID uint
 			encodeSibLinkKey(fileOID, survivor.siblingID),
 			encodeSibMapKey(survivor.siblingID),
 		)
-		survivorDrecKey := encodeDrecKey(survivor.parentOID, survivor.name)
+		survivorDrecKey := v.drecKey(survivor.parentOID, survivor.name)
 		_, survivorDrecVal, err := v.lookupFSTreeFirst(survivorDrecKey)
 		if err != nil {
 			return fmt.Errorf("apfs: DeleteFile (alias): lookup survivor drec: %w", err)
@@ -337,7 +337,7 @@ func (v *Volume) deleteHardlinkAlias(parentOID uint64, name string, fileOID uint
 		}
 		// Decrement parent's nchildren by 1 (one alias gone).
 		if parentOID == apfsRootDirInoNum {
-			filtered = upsertRootDir(filtered)
+			filtered = upsertRootDir(filtered, v.hashedDrecKeys())
 		} else {
 			var perr error
 			filtered, perr = patchParentNchildrenInList(filtered, parentOID)
@@ -783,7 +783,7 @@ func (v *Volume) DeleteDirectory(parentOID uint64, name string) error {
 	}
 
 	// 1. Look up the drec under (parentOID, name) → dirOID.
-	drecKey := encodeDrecKey(parentOID, name)
+	drecKey := v.drecKey(parentOID, name)
 	_, drecVal, err := v.lookupFSTreeFirst(drecKey)
 	if err != nil {
 		return fmt.Errorf("apfs: DeleteDirectory: lookup drec %q under %d: %w", name, parentOID, err)
@@ -864,7 +864,7 @@ func (v *Volume) DeleteDirectory(parentOID uint64, name string) error {
 		}
 		filtered := filterOutKeys(existing, keysOnly)
 		if parentOID == apfsRootDirInoNum {
-			filtered = upsertRootDir(filtered)
+			filtered = upsertRootDir(filtered, v.hashedDrecKeys())
 		} else {
 			var perr error
 			filtered, perr = patchParentNchildrenInList(filtered, parentOID)

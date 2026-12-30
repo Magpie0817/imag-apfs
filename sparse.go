@@ -67,7 +67,7 @@ func (v *Volume) CreateSparseFile(parentOID uint64, name string, size uint64) (u
 	inodeVal := encodeInodeValue(newOID, parentOID, size, allocSize, 0o100644)
 	extKey := encodeFileExtentKey(newOID, 0)
 	extVal := encodeFileExtentValue(allocSize, 0) // phys=0 → sparse hole
-	drKey := encodeDrecKey(parentOID, name)
+	drKey := v.drecKey(parentOID, name)
 	drVal := encodeDrecValue(newOID, drecTypeRegFile)
 	dstreamIDKey := encodeDStreamIDKey(newOID)
 	dstreamIDVal := encodeDStreamIDValue(1)
@@ -94,7 +94,7 @@ func (v *Volume) CreateSparseFile(parentOID uint64, name string, size uint64) (u
 			all = upsertEntry(all, ne.key, ne.val)
 		}
 		if rebindToRoot {
-			all = upsertRootDir(all)
+			all = upsertRootDir(all, v.hashedDrecKeys())
 		} else {
 			all, err = patchParentNchildrenInList(all, parentOID)
 			if err != nil {

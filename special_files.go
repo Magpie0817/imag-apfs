@@ -107,7 +107,7 @@ func (v *Volume) createSpecialInode(parentOID uint64, name string, mode, drecTyp
 	}
 	inodeKey := encodeInodeKey(newOID)
 	inodeVal := encodeSpecialInodeValue(newOID, parentOID, mode, xfieldType, rdev)
-	drKey := encodeDrecKey(parentOID, name)
+	drKey := v.drecKey(parentOID, name)
 	drVal := encodeDrecValue(newOID, drecType)
 	newRecords := []fsLeafKV{
 		{key: inodeKey, val: inodeVal},
@@ -129,7 +129,7 @@ func (v *Volume) createSpecialInode(parentOID uint64, name string, mode, drecTyp
 			all = upsertEntry(all, ne.key, ne.val)
 		}
 		if rebindToRoot {
-			all = upsertRootDir(all)
+			all = upsertRootDir(all, v.hashedDrecKeys())
 		} else {
 			all, err = patchParentNchildrenInList(all, parentOID)
 			if err != nil {

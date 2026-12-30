@@ -142,7 +142,7 @@ func (d *driver) resolvePath(path string) (uint64, Inode, error) {
 		if name == "" {
 			continue
 		}
-		drecKey := encodeDrecKey(parentOID, name)
+		drecKey := d.v.drecKey(parentOID, name)
 		drecVal, found, err := d.v.lookupExisting(drecKey)
 		if err != nil {
 			return 0, Inode{}, fmt.Errorf("apfs: driver: lookup %q: %w", name, err)
@@ -365,7 +365,7 @@ func (d *driver) WriteFile(path string, data []byte, perm os.FileMode) error {
 		}
 	}
 	// If the file already exists, overwrite; otherwise create.
-	drecKey := encodeDrecKey(parentOID, name)
+	drecKey := d.v.drecKey(parentOID, name)
 	drecVal, found, lookErr := d.v.lookupExisting(drecKey)
 	if lookErr != nil {
 		return fmt.Errorf("apfs: WriteFile: lookup %q: %w", path, lookErr)
@@ -440,7 +440,7 @@ func (d *driver) Symlink(target, linkPath string) error {
 	if err != nil {
 		return fmt.Errorf("apfs: Symlink: parent %q: %w", parent, err)
 	}
-	if _, found, e := d.v.lookupExisting(encodeDrecKey(parentOID, name)); e != nil {
+	if _, found, e := d.v.lookupExisting(d.v.drecKey(parentOID, name)); e != nil {
 		return fmt.Errorf("apfs: Symlink: lookup %q: %w", linkPath, e)
 	} else if found {
 		return fmt.Errorf("apfs: Symlink: %q already exists", linkPath)
@@ -478,7 +478,7 @@ func (d *driver) Link(oldPath, newPath string) error {
 	if err != nil {
 		return fmt.Errorf("apfs: Link: parent %q: %w", parent, err)
 	}
-	if _, found, e := d.v.lookupExisting(encodeDrecKey(parentOID, name)); e != nil {
+	if _, found, e := d.v.lookupExisting(d.v.drecKey(parentOID, name)); e != nil {
 		return fmt.Errorf("apfs: Link: lookup %q: %w", newPath, e)
 	} else if found {
 		return fmt.Errorf("apfs: Link: %q already exists", newPath)
@@ -592,7 +592,7 @@ func (d *driver) mkdirLocked(path string, perm os.FileMode) error {
 		if name == "" {
 			continue
 		}
-		drecKey := encodeDrecKey(parentOID, name)
+		drecKey := d.v.drecKey(parentOID, name)
 		drecVal, found, lookErr := d.v.lookupExisting(drecKey)
 		if lookErr != nil {
 			return fmt.Errorf("apfs: MkDir: lookup %q: %w", name, lookErr)

@@ -149,7 +149,7 @@ func (v *Volume) CreateFileMode(parentOID uint64, name string, data []byte, perm
 	inodeVal := encodeInodeValue(newOID, parentOID, uint64(len(data)), extLen, 0o100000|perm&0o7777)
 	extKey := encodeFileExtentKey(newOID, 0)
 	extVal := encodeFileExtentValue(extLen, firstBlock)
-	drKey := encodeDrecKey(parentOID, name)
+	drKey := v.drecKey(parentOID, name)
 	drVal := encodeDrecValue(newOID, drecTypeRegFile)
 	dstreamIDKey := encodeDStreamIDKey(newOID)
 	dstreamIDVal := encodeDStreamIDValue(1)
@@ -178,7 +178,7 @@ func (v *Volume) CreateFileMode(parentOID uint64, name string, data []byte, perm
 		all = append(all, existing...)
 		all = append(all, newRecords...)
 		if rebindToRoot {
-			all = upsertRootDir(all)
+			all = upsertRootDir(all, v.hashedDrecKeys())
 		} else {
 			all, err = patchParentNchildrenInList(all, parentOID)
 			if err != nil {
@@ -299,7 +299,7 @@ func (v *Volume) CreateSymlink(parentOID uint64, name, target string) (uint64, e
 	const symlinkMode = uint16(0o120000) | 0o777 // S_IFLNK = 0o120000
 	inodeKey := encodeInodeKey(newOID)
 	inodeVal := encodeSymlinkInodeValue(newOID, parentOID, symlinkMode)
-	drKey := encodeDrecKey(parentOID, name)
+	drKey := v.drecKey(parentOID, name)
 	drVal := encodeDrecValue(newOID, drecTypeSymlink)
 	// Symlink target as a NUL-terminated embedded xattr.
 	targetBytes := append([]byte(target), 0)
@@ -327,7 +327,7 @@ func (v *Volume) CreateSymlink(parentOID uint64, name, target string) (uint64, e
 			all = upsertEntry(all, ne.key, ne.val)
 		}
 		if rebindToRoot {
-			all = upsertRootDir(all)
+			all = upsertRootDir(all, v.hashedDrecKeys())
 		} else {
 			all, err = patchParentNchildrenInList(all, parentOID)
 			if err != nil {
@@ -665,7 +665,7 @@ func (v *Volume) CreateHardlink(targetOID, newParentOID uint64, newName string) 
 	binary.LittleEndian.PutUint32(updatedInodeVal[56:60], curNlink+1)
 	// CreateHardlink is a metadata-change op (nlink changes).
 	touchInodeTimes(updatedInodeVal, false /* mod */)
-	aliasDrecKey := encodeDrecKey(newParentOID, newName)
+	aliasDrecKey := v.drecKey(newParentOID, newName)
 
 	if curNlink == 1 {
 		// 1→2 transition: retroactively create J_SIBLING_LINK / J_SIBLING_MAP
@@ -787,7 +787,7 @@ func (v *Volume) CreateHardlink(targetOID, newParentOID uint64, newName string) 
 			all = upsertEntry(all, ne.key, ne.val)
 		}
 		if newParentOID == apfsRootDirInoNum {
-			all = upsertRootDir(all)
+			all = upsertRootDir(all, v.hashedDrecKeys())
 		} else {
 			all, err = patchParentNchildrenInList(all, newParentOID)
 			if err != nil {
@@ -894,7 +894,7 @@ func (v *Volume) CreateDirectory(parentOID uint64, name string, perm uint16) (ui
 	mode := uint16(0o40000) | (perm & 0o7777)
 	dirInodeKey := encodeInodeKey(newOID)
 	dirInodeVal := encodeDirInodeValue(newOID, parentOID, mode, name, 0)
-	drKey := encodeDrecKey(parentOID, name)
+	drKey := v.drecKey(parentOID, name)
 	drVal := encodeDrecValue(newOID, drecTypeDir)
 	newRecords := []fsLeafKV{
 		{key: dirInodeKey, val: dirInodeVal},
@@ -917,7 +917,7 @@ func (v *Volume) CreateDirectory(parentOID uint64, name string, perm uint16) (ui
 			all = upsertEntry(all, ne.key, ne.val)
 		}
 		if rebindToRoot {
-			all = upsertRootDir(all)
+			all = upsertRootDir(all, v.hashedDrecKeys())
 		} else {
 			all, err = patchParentNchildrenInList(all, parentOID)
 			if err != nil {
@@ -1136,6 +1136,18 @@ func (c *Container) blockRangeInContainer(block, count uint64) bool {
 // blocks; it refuses (rather than hands out) a range that does not fit
 // inside the container.
 func (v *Volume) nextFreeBlockN(n uint64) (uint64, error) {
+	// imag-apfs fork: on containers with a real multi-chunk spaceman, allocate
+	// straight from the chunk bitmaps (marks the bitmap + CIB/spaceman free
+	// counters on disk immediately). Falls back to the upstream bump logic
+	// (chunk 0 only) when no spaceman info is available.
+	if paddr, ok, err := v.c.allocFromSpaceman(n); err != nil {
+		return 0, err
+	} else if ok {
+		if v.allocCursor < paddr+n {
+			v.allocCursor = paddr + n
+		}
+		return paddr, nil
+	}
 	candidate := uint64(formatMetadataBlocks)
 	if v.allocCursor > candidate {
 		candidate = v.allocCursor
@@ -1253,6 +1265,14 @@ func (c *Container) firstFreeBlockAtOrAfter(start uint64) (uint64, bool, error) 
 // covers our hardcoded metadata range).
 func (c *Container) markBlocksAllocated(block, count uint64) error {
 	if count == 0 {
+		return nil
+	}
+	// imag-apfs fork: handle any spaceman chunk first. Blocks that were
+	// already marked by allocFromSpaceman are a no-op here (no double
+	// decrement of ci_free_count / sm_free_count).
+	if handled, err := c.markChunkBlocks(block, count); err != nil {
+		return err
+	} else if handled {
 		return nil
 	}
 	loc, err := c.locateChunkZero()
@@ -1915,14 +1935,10 @@ func encodeDStreamIDValue(refcnt uint32) []byte {
 // parser handles both shapes uniformly via the low-10-bits-of-uint32
 // length field (which equals the uint16 length for short names).
 func encodeDrecKey(parentOID uint64, name string) []byte {
-	tail := append([]byte(name), 0)
-	k := make([]byte, 12+len(tail))
-	binary.LittleEndian.PutUint64(k[0:8], objKeyHeader(parentOID, jTypeDirRec))
-	hash := drecNameHash(name)
-	nameLenAndHash := uint32(len(tail)) | (hash << 10)
-	binary.LittleEndian.PutUint32(k[8:12], nameLenAndHash)
-	copy(k[12:], tail)
-	return k
+	// Legacy default: hashed shape (format containers are case-insensitive).
+	// Volume-aware callers use v.drecKey() which picks the shape from the
+	// volume's APSB incompat flags.
+	return encodeDrecKeyMode(parentOID, name, true)
 }
 
 // drecNameHash computes mkapfs's CRC-32C hash of the directory name as
@@ -2020,7 +2036,7 @@ func encodeDrecValue(fileID uint64, fileType uint16) []byte {
 // shape exactly: four records (two dentries + two inodes) at format time.
 //
 // `entries` is the full FS-tree leaf contents being assembled.
-func upsertRootDir(entries []fsLeafKV) []fsLeafKV {
+func upsertRootDir(entries []fsLeafKV, hashed bool) []fsLeafKV {
 	// Count J_DIR_REC entries whose key oid (= parent) is the root dir,
 	// for the root inode's nchildren field.
 	var nchildren uint32
@@ -2040,7 +2056,7 @@ func upsertRootDir(entries []fsLeafKV) []fsLeafKV {
 	rootInodeVal := encodeDirInodeValue(apfsRootDirInoNum, apfsRootDirParent, 0o40755, "root", nchildren)
 	entries = upsertEntry(entries, rootInodeKey, rootInodeVal)
 	// 2. The dentry from the synthetic parent (oid=1) → root.
-	rootDrecKey := encodeDrecKey(apfsRootDirParent, "root")
+	rootDrecKey := encodeDrecKeyMode(apfsRootDirParent, "root", hashed)
 	rootDrecVal := encodeDrecValue(apfsRootDirInoNum, drecTypeDir)
 	entries = upsertEntry(entries, rootDrecKey, rootDrecVal)
 	// 3. The private-dir inode (always empty: nchildren = 0).
@@ -2048,7 +2064,7 @@ func upsertRootDir(entries []fsLeafKV) []fsLeafKV {
 	privInodeVal := encodeDirInodeValue(apfsPrivDirInoNum, apfsRootDirParent, 0o40755, "private-dir", 0)
 	entries = upsertEntry(entries, privInodeKey, privInodeVal)
 	// 4. The dentry from the synthetic parent (oid=1) → private-dir.
-	privDrecKey := encodeDrecKey(apfsRootDirParent, "private-dir")
+	privDrecKey := encodeDrecKeyMode(apfsRootDirParent, "private-dir", hashed)
 	privDrecVal := encodeDrecValue(apfsPrivDirInoNum, drecTypeDir)
 	entries = upsertEntry(entries, privDrecKey, privDrecVal)
 	return entries
