@@ -139,6 +139,44 @@ func (v *Volume) deleteFileLocked(parentOID uint64, name string) error {
 	// Add the drec key (keyed under parentOID, not fileOID).
 	toRemove = append(toRemove, recordToRemove{key: append([]byte(nil), drecKey...)})
 
+	// 3b. xattr stream objects (e.g. com.apple.ResourceFork of a decmpfs
+	// compressed file) live under their own xattr stream id: their
+	// J_FILE_EXTENT / J_DSTREAM_ID records are keyed by that id, not by
+	// fileOID. Delete them with the file (and free their extents) so
+	// deleting a compressed file leaves no orphan records or leaks.
+	var streamIDs []uint64
+	if err := v.visitFSTreeTypeRange(fileOID, jTypeXattr, func(k, val []byte) (bool, error) {
+		if len(val) >= 12 {
+			flags := binary.LittleEndian.Uint16(val[0:2])
+			if flags&xattrFlagDataStream != 0 {
+				sid := binary.LittleEndian.Uint64(val[4:12])
+				if sid != 0 {
+					streamIDs = append(streamIDs, sid)
+				}
+			}
+		}
+		return true, nil
+	}); err != nil {
+		return fmt.Errorf("apfs: DeleteFile: scan xattr streams: %w", err)
+	}
+	for _, sid := range streamIDs {
+		for _, typ := range []uint8{jTypeFileExt, jTypeDStreamID} {
+			ty := typ
+			if err := v.visitFSTreeTypeRange(sid, ty, func(k, val []byte) (bool, error) {
+				toRemove = append(toRemove, recordToRemove{key: append([]byte(nil), k...)})
+				if ty == jTypeFileExt {
+					if ext, ok := decodeFileExtent(k, val); ok {
+						blocks := (ext.length + bs - 1) / bs
+						extents = append(extents, extentInfo{physBlock: ext.physBlock, blockCount: blocks})
+					}
+				}
+				return true, nil
+			}); err != nil {
+				return fmt.Errorf("apfs: DeleteFile: enumerate xattr stream %d: %w", sid, err)
+			}
+		}
+	}
+
 	// 4. Free each extent's blocks: clear chunk bitmap, increment
 	//    ci_free_count + sm_free_count. Also remove from extent-ref tree.
 	totalFreedBlocks := uint64(0)
@@ -555,6 +593,13 @@ func (v *Volume) removeKeyFromLeaf(leafPaddr, leafOID, leafXID uint64, key []byt
 // path, only that ci_free_count + sm_free_count + bitmap agree.
 func (c *Container) markBlocksFreed(block, count uint64) error {
 	if count == 0 {
+		return nil
+	}
+	// imag-apfs fork: multi-chunk spaceman first (blocks allocated in any
+	// chunk, e.g. the 20 MiB file in chunk 1 of the iOS 12 rootfs).
+	if handled, err := c.markChunkBlocksFreed(block, count); err != nil {
+		return err
+	} else if handled {
 		return nil
 	}
 	loc, err := c.locateChunkZero()

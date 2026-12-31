@@ -299,6 +299,31 @@ func cmdDF(im *image, chunks bool) error {
 	return nil
 }
 
+func cmdCheck(im *image) error {
+	rep, err := im.v.CheckConsistency()
+	if err != nil {
+		return err
+	}
+	fmt.Printf("volume: %q\n", rep.VolumeName)
+	fmt.Printf("fs_tree: keys=%d nodes=%d levels=%d longest_key=%d longest_val=%d\n",
+		rep.Keys, rep.Nodes, rep.Levels, rep.LongestKey, rep.LongestVal)
+	fmt.Printf("inodes=%d dirs=%d files=%d symlinks=%d other=%d drecs=%d\n",
+		rep.Inodes, rep.Dirs, rep.Files, rep.Symlinks, rep.Other, rep.Drecs)
+	fmt.Printf("extents=%d extent_blocks=%d fs_alloc_count=%d free_blocks=%d\n",
+		rep.Extents, rep.ExtBlocks, rep.AllocCount, rep.FreeBlocks)
+	for _, w := range rep.Warnings {
+		fmt.Printf("warn: %s\n", w)
+	}
+	for _, e := range rep.Errors {
+		fmt.Printf("ERROR: %s\n", e)
+	}
+	if len(rep.Errors) > 0 {
+		return fmt.Errorf("consistency check found %d error(s)", len(rep.Errors))
+	}
+	fmt.Println("consistency: OK")
+	return nil
+}
+
 func cmdLs(im *image, p string) error {
 	in, cp, _, err := im.resolve(p)
 	if err != nil {
@@ -396,16 +421,39 @@ func (im *image) putFile(p string, data []byte, mode uint16, createOnly bool) er
 		if createOnly {
 			return fmt.Errorf("exists: %s", cp)
 		}
-		// Refuse to overwrite a decmpfs-compressed file: its content lives
-		// in decmpfs/resource-fork xattrs, and a raw in-place overwrite
-		// would leave those xattrs pointing at stale data.
+		// Files with decmpfs compression or stream xattrs (com.apple.ResourceFork
+		// etc.) carry their content in xattr streams, not in ordinary extents.
+		// Replace those by deleting the record (which now also removes and
+		// frees the xattr stream objects) and creating a fresh uncompressed
+		// file with the same name and permission bits.
 		xs, xerr := im.v.ListXAttrs(*existing)
+		replaceWhole := false
 		if xerr == nil {
 			for _, x := range xs {
-				if x.Name == "com.apple.decmpfs" {
-					return fmt.Errorf("refusing to overwrite compressed file %s (decmpfs); remove and recreate it instead", cp)
+				if x.Name == "com.apple.decmpfs" || x.StreamID != 0 {
+					replaceWhole = true
+					break
 				}
 			}
+		}
+		if replaceWhole {
+			oldMode := existing.Mode & 07777
+			if oldMode == 0 {
+				oldMode = 0644
+			}
+			if derr := im.v.DeleteFile(parent.ID, name); derr != nil {
+				return fmt.Errorf("replace %s (delete old): %w", cp, derr)
+			}
+			im.idx.remove(existing)
+			delete(im.written, existing.ID)
+			oid, cerr := im.v.CreateFileMode(parent.ID, name, data, oldMode)
+			if cerr != nil {
+				return fmt.Errorf("replace %s (create new): %w", cp, cerr)
+			}
+			im.idx.add(&apfs.Inode{ID: oid, ParentID: parent.ID, Name: name, Mode: 0100000 | oldMode, Size: uint64(len(data))})
+			im.written[oid] = data
+			fmt.Printf("replaced compressed/stream %s oid=%d (%d bytes, mode %04o)\n", cp, oid, len(data), oldMode)
+			return nil
 		}
 		oid := existing.ID
 		if err := im.v.OverwriteFile(oid, data); err != nil {
@@ -544,7 +592,7 @@ func main() {
 	args := os.Args[3:]
 
 	switch cmd {
-	case "info", "df", "ls", "cat", "extract":
+	case "info", "df", "ls", "cat", "extract", "check":
 		im, err := openImage(imgPath, false)
 		if err != nil {
 			fatal(err)
@@ -554,6 +602,8 @@ func main() {
 		switch cmd {
 		case "info":
 			e = cmdInfo(im)
+		case "check":
+			e = cmdCheck(im)
 		case "df":
 			chunks := false
 			for _, a := range args {

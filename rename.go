@@ -244,25 +244,17 @@ func (v *Volume) Rename(oldParentOID uint64, oldName string, newParentOID uint64
 			return fmt.Errorf("apfs: Rename: update inode: %w", err)
 		}
 	}
-	// 4d. Refresh nchildren for old + new parents.
-	if oldParentOID == apfsRootDirInoNum {
-		if err := v.refreshNonRootParentNchildren(apfsRootDirInoNum, leafXID, rootPaddr, true); err != nil {
-			return fmt.Errorf("apfs: Rename: refresh root inode (old): %w", err)
-		}
-	} else {
-		if err := v.refreshNonRootParentNchildren(oldParentOID, leafXID, rootPaddr, false); err != nil {
+	// 4d. nchildren: a rename inside one directory leaves its drec count
+	// unchanged; a cross-directory move removes one drec from the old parent
+	// and adds one to the new parent.  (adjustParentNchildren applies a
+	// +/-1 delta; calling the +1 insert helper twice here used to inflate
+	// the same-parent count by one on real multi-level trees.)
+	if parentChanged {
+		if err := v.adjustParentNchildren(oldParentOID, leafXID, rootPaddr, -1); err != nil {
 			return fmt.Errorf("apfs: Rename: refresh old parent: %w", err)
 		}
-	}
-	if parentChanged {
-		if newParentOID == apfsRootDirInoNum {
-			if err := v.refreshNonRootParentNchildren(apfsRootDirInoNum, leafXID, rootPaddr, true); err != nil {
-				return fmt.Errorf("apfs: Rename: refresh root inode (new): %w", err)
-			}
-		} else {
-			if err := v.refreshNonRootParentNchildren(newParentOID, leafXID, rootPaddr, false); err != nil {
-				return fmt.Errorf("apfs: Rename: refresh new parent: %w", err)
-			}
+		if err := v.adjustParentNchildren(newParentOID, leafXID, rootPaddr, +1); err != nil {
+			return fmt.Errorf("apfs: Rename: refresh new parent: %w", err)
 		}
 	}
 	if !v.rootNode.IsLeaf() {

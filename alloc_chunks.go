@@ -42,10 +42,10 @@ type spaceChunkInfo struct {
 }
 
 type spaceChunks struct {
-	smPaddr  uint64
-	smBlock  []byte
+	smPaddr   uint64
+	smBlock   []byte
 	blockSize uint64
-	infos    []spaceChunkInfo
+	infos     []spaceChunkInfo
 }
 
 // loadSpaceChunks resolves the live spaceman, CIB list and chunk_info array.
@@ -221,6 +221,75 @@ func (c *Container) allocFromSpaceman(n uint64) (uint64, bool, error) {
 		return ci.addr + runStart, true, nil
 	}
 	return 0, true, ErrNoSpace
+}
+
+// markChunkBlocksFreed clears block/count in the spaceman chunk that
+// contains it and increments the chunk's ci_free_count and the spaceman's
+// total free count. Returns handled=false when the container has no
+// multi-chunk spaceman (caller falls back to the legacy chunk-0 path).
+func (c *Container) markChunkBlocksFreed(block, count uint64) (handled bool, err error) {
+	if count == 0 {
+		return true, nil
+	}
+	sc, err := c.loadSpaceChunks()
+	if err != nil || sc == nil {
+		return false, err
+	}
+	bs := sc.blockSize
+	for idx := range sc.infos {
+		ci := &sc.infos[idx]
+		if block < ci.addr || block+count > ci.addr+ci.blocks {
+			continue
+		}
+		bm, err := c.readBlockRaw(ci.bitmapPaddr)
+		if err != nil {
+			return true, err
+		}
+		var cleared uint64
+		for i := uint64(0); i < count; i++ {
+			bit := block - ci.addr + i
+			if bit/8 >= uint64(len(bm)) {
+				return true, fmt.Errorf("apfs: free: block %d outside chunk bitmap", block)
+			}
+			if bm[bit/8]&(1<<(bit%8)) != 0 {
+				bm[bit/8] &^= 1 << (bit % 8)
+				cleared++
+			}
+		}
+		if cleared == 0 {
+			return true, nil
+		}
+		if _, err := c.w.WriteAt(bm, int64(ci.bitmapPaddr*bs)); err != nil {
+			return true, fmt.Errorf("apfs: free: write chunk bitmap: %w", err)
+		}
+		cibBlock, err := c.readBlock(ci.cibPaddr)
+		if err != nil {
+			return true, err
+		}
+		if ci.cibOffset+24 <= len(cibBlock) {
+			fc := binary.LittleEndian.Uint32(cibBlock[ci.cibOffset+20 : ci.cibOffset+24])
+			if uint64(fc)+cleared > ci.blocks {
+				fc = uint32(ci.blocks)
+			} else {
+				fc += uint32(cleared)
+			}
+			binary.LittleEndian.PutUint32(cibBlock[ci.cibOffset+20:ci.cibOffset+24], fc)
+			sealBlock(cibBlock)
+			if _, err := c.w.WriteAt(cibBlock, int64(ci.cibPaddr*bs)); err != nil {
+				return true, fmt.Errorf("apfs: free: write CIB: %w", err)
+			}
+		}
+		smBlock := append([]byte(nil), sc.smBlock...)
+		fc64 := binary.LittleEndian.Uint64(smBlock[0x48:0x50])
+		fc64 += cleared
+		binary.LittleEndian.PutUint64(smBlock[0x48:0x50], fc64)
+		sealBlock(smBlock)
+		if _, err := c.w.WriteAt(smBlock, int64(sc.smPaddr*bs)); err != nil {
+			return true, fmt.Errorf("apfs: free: write spaceman: %w", err)
+		}
+		return true, nil
+	}
+	return false, nil
 }
 
 // markChunkBlocks records block/count in the spaceman chunk that contains it.
